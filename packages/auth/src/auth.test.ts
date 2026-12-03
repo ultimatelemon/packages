@@ -45,6 +45,11 @@ describe('safeReturnTo', () => {
     ['https://evil.example', '/'],
     ['//evil.example', '/'],
     ['/\\evil.example', '/'],
+    ['/.//evil.example', '/'],
+    ['/a/..//evil.example', '/'],
+    ['/%2e//evil.example', '/'],
+    ['/./\\evil.example', '/'],
+    ['/a/../b', '/b'],
     ['relative', '/']
   ])('%s -> %s', (input, expected) => {
     expect(safeReturnTo(input)).toBe(expected);
