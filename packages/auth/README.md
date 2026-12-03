@@ -175,7 +175,9 @@ appUrl)` would drop `/account` from `https://id.example/account`.
   "User Info inside ID Token" is on, so it falls back to the userinfo
   endpoint.
 - **Open redirects.** `returnTo` goes through the URL parser: `/\evil.example`
-  passes a string check for `//` but resolves to another origin.
+  passes a string check for `//` but resolves to another origin. A path that
+  resolves to `//` or `/\` after dot segments are removed (`/.//evil.example`)
+  falls back to `/`.
 - **Local http.** A plain-http issuer is rejected unless the consumer opts in
   with `allowInsecureHttp: true` — and never in production, regardless of that
   flag. The opt-in also only applies to a loopback issuer hostname
