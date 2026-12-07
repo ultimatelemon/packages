@@ -28,7 +28,10 @@ import * as client from 'openid-client';
 
 import { AuthError, createAuth, describeAuthError } from './auth.js';
 import { safeReturnTo } from './return-to.js';
-import { signSession, verifySession } from './session.js';
+import { isFreshLogin, signSession, verifySession } from './session.js';
+
+import type { LoginResult } from './auth.js';
+import type { Session } from './session.js';
 
 const keys = {
   secret: 'x'.repeat(32),
@@ -69,7 +72,7 @@ describe('session', () => {
     });
   });
 
-  it('carries authTime, defaulting to the signing time', async () => {
+  it('carries authTime, and leaves it out when unknown', async () => {
     const now = Math.floor(Date.now() / 1000);
     const given = await signSession(
       { sub: 'u1', email: 'a@b.c', name: null, authTime: now - 600 },
@@ -80,17 +83,17 @@ describe('session', () => {
       authTime: now - 600
     });
 
-    const fresh = await signSession(
+    const unknown = await signSession(
       { sub: 'u1', email: 'a@b.c', name: null },
       keys,
       now
     );
-    await expect(verifySession(fresh, keys)).resolves.toMatchObject({
-      authTime: now
-    });
+    const session = await verifySession(unknown, keys);
+    expect(session).not.toBeNull();
+    expect(session).not.toHaveProperty('authTime');
   });
 
-  it('reads a 1.0.0 session without auth_time as authenticated at iat', async () => {
+  it('reads a session without auth_time as having no auth time, not iat', async () => {
     const now = Math.floor(Date.now() / 1000);
     const legacy = await new SignJWT({ email: 'a@b.c', name: null })
       .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
@@ -100,9 +103,27 @@ describe('session', () => {
       .setIssuer(keys.audience)
       .setAudience(keys.audience)
       .sign(new TextEncoder().encode(keys.secret));
-    await expect(verifySession(legacy, keys)).resolves.toMatchObject({
-      authTime: now - 30
-    });
+    const session = await verifySession(legacy, keys);
+    expect(session).toMatchObject({ sub: 'u1' });
+    expect(session).not.toHaveProperty('authTime');
+  });
+
+  it('ignores a non-numeric auth_time in a session', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const token = await new SignJWT({
+      email: 'a@b.c',
+      name: null,
+      auth_time: String(now)
+    })
+      .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
+      .setSubject('u1')
+      .setIssuedAt(now)
+      .setExpirationTime(now + 30)
+      .setIssuer(keys.audience)
+      .setAudience(keys.audience)
+      .sign(new TextEncoder().encode(keys.secret));
+    const session = await verifySession(token, keys);
+    expect(session).not.toHaveProperty('authTime');
   });
 
   it('rejects another secret, audience or an expired token', async () => {
@@ -137,6 +158,22 @@ describe('session', () => {
         { ...keys, secret: 'short' }
       )
     ).rejects.toThrow(RangeError);
+  });
+});
+
+describe('isFreshLogin', () => {
+  const now = 1_000_000;
+
+  it('is fresh only within the window', () => {
+    expect(isFreshLogin({ authTime: now - 60 }, 600, now)).toBe(true);
+    expect(isFreshLogin({ authTime: now - 600 }, 600, now)).toBe(true);
+    expect(isFreshLogin({ authTime: now - 601 }, 600, now)).toBe(false);
+  });
+
+  it('is never fresh without an auth time', () => {
+    expect(isFreshLogin({}, 600, now)).toBe(false);
+    expect(isFreshLogin({ authTime: undefined }, 600, now)).toBe(false);
+    expect(isFreshLogin({ authTime: Number.NaN }, 600, now)).toBe(false);
   });
 });
 
@@ -204,6 +241,36 @@ describe('createAuth', () => {
     );
     expect(again.searchParams.get('prompt')).toBe('login');
     expect(again.searchParams.get('code_challenge_method')).toBe('S256');
+  });
+
+  it('sends max_age only for a fresh login, so the provider returns auth_time', async () => {
+    const plain = await auth.startLogin('/x');
+    expect(new URL(plain.url).searchParams.get('max_age')).toBeNull();
+    expect(JSON.parse(plain.cookie.value)).not.toHaveProperty('maxAge');
+
+    const again = await auth.startLogin('/x', { reauthenticate: true });
+    expect(new URL(again.url).searchParams.get('max_age')).toBe('300');
+    expect(JSON.parse(again.cookie.value)).toMatchObject({ maxAge: 300 });
+
+    const custom = await auth.startLogin('/x', {
+      reauthenticate: true,
+      maxAgeSeconds: 60
+    });
+    expect(new URL(custom.url).searchParams.get('max_age')).toBe('60');
+
+    const zero = new URL(
+      (await auth.startLogin('/x', { maxAgeSeconds: 0 })).url
+    );
+    expect(zero.searchParams.get('max_age')).toBe('0');
+    expect(zero.searchParams.get('prompt')).toBeNull();
+  });
+
+  it('rejects an invalid maxAgeSeconds', async () => {
+    for (const maxAgeSeconds of [-1, 1.5, Number.NaN]) {
+      await expect(
+        auth.startLogin('/x', { maxAgeSeconds })
+      ).rejects.toBeInstanceOf(RangeError);
+    }
   });
 });
 
@@ -372,6 +439,99 @@ describe('createAuth - exchange_failed scope', () => {
     expect(result.session).not.toHaveProperty(
       'urn:zitadel:iam:org:project:roles'
     );
+  });
+
+  function grantWith(
+    extra: Record<string, unknown>
+  ): Awaited<ReturnType<typeof client.authorizationCodeGrant>> {
+    return {
+      access_token: 'at',
+      token_type: 'bearer',
+      claims: () => ({
+        iss: 'https://id.example',
+        sub: 'u1',
+        aud: 'id',
+        iat: 0,
+        exp: 0,
+        email: 'a@b.c',
+        ...extra
+      })
+    } as unknown as Awaited<ReturnType<typeof client.authorizationCodeGrant>>;
+  }
+
+  async function sessionAfterLogin(
+    extra: Record<string, unknown>
+  ): Promise<{ result: LoginResult; stored: Session | null }> {
+    const instance = freshAuth();
+    vi.mocked(client.authorizationCodeGrant).mockResolvedValueOnce(
+      grantWith(extra)
+    );
+    const result = await instance.finishLogin(
+      'https://app.example/api/auth/callback?code=x',
+      validFlowCookie
+    );
+    const cookie = result.cookies.find(
+      (c) => c.name === instance.sessionCookieName()
+    );
+    return { result, stored: await instance.readSession(cookie?.value) };
+  }
+
+  it('gives a session without auth time when the id_token has no auth_time', async () => {
+    const { result, stored } = await sessionAfterLogin({});
+    expect(result.session).not.toHaveProperty('authTime');
+    expect(stored).toMatchObject({ sub: 'u1' });
+    expect(stored).not.toHaveProperty('authTime');
+    expect(isFreshLogin(result.session, 600)).toBe(false);
+    expect(stored && isFreshLogin(stored, 600)).toBe(false);
+  });
+
+  it('keeps a numeric auth_time from the id_token', async () => {
+    const authTime = Math.floor(Date.now() / 1000) - 5;
+    const { result, stored } = await sessionAfterLogin({
+      auth_time: authTime
+    });
+    expect(result.session.authTime).toBe(authTime);
+    expect(stored?.authTime).toBe(authTime);
+    expect(isFreshLogin(result.session, 600)).toBe(true);
+  });
+
+  it('ignores a non-numeric auth_time in the id_token', async () => {
+    const { result, stored } = await sessionAfterLogin({
+      auth_time: String(Math.floor(Date.now() / 1000))
+    });
+    expect(result.session).not.toHaveProperty('authTime');
+    expect(stored).not.toHaveProperty('authTime');
+    expect(isFreshLogin(result.session, 600)).toBe(false);
+  });
+
+  it('has openid-client enforce max_age from the flow cookie', async () => {
+    const instance = freshAuth();
+    const grant = vi.mocked(client.authorizationCodeGrant);
+    grant.mockClear();
+    grant.mockResolvedValueOnce(grantWith({ auth_time: 1 }));
+    grant.mockResolvedValueOnce(grantWith({ auth_time: 1 }));
+
+    await instance.finishLogin(
+      'https://app.example/api/auth/callback?code=x',
+      JSON.stringify({ ...JSON.parse(validFlowCookie), maxAge: 300 })
+    );
+    expect(grant.mock.calls[0]?.[2]).toMatchObject({ maxAge: 300 });
+
+    await instance.finishLogin(
+      'https://app.example/api/auth/callback?code=x',
+      validFlowCookie
+    );
+    expect(grant.mock.calls[1]?.[2]).not.toHaveProperty('maxAge');
+  });
+
+  it('treats a flow cookie with an invalid maxAge as expired', async () => {
+    const instance = freshAuth();
+    await expect(
+      instance.finishLogin(
+        'https://app.example/api/auth/callback?code=x',
+        JSON.stringify({ ...JSON.parse(validFlowCookie), maxAge: '300' })
+      )
+    ).rejects.toMatchObject({ code: 'flow_expired' });
   });
 
   it('still wraps a genuine client.authorizationCodeGrant() failure as AuthError exchange_failed with the original error as cause', async () => {
