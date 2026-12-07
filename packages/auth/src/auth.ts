@@ -2,7 +2,7 @@ import * as client from 'openid-client';
 
 import { cookie, hostCookieName } from './cookies.js';
 import { safeReturnTo } from './return-to.js';
-import { signSession, verifySession } from './session.js';
+import { isAuthTime, signSession, verifySession } from './session.js';
 
 import type { CookieToSet } from './cookies.js';
 import type { Session, SessionKeys } from './session.js';
@@ -27,8 +27,12 @@ export interface AuthConfig {
 
 export interface LoginOptions {
   // Ask for credentials even when the identity provider has a session, e.g.
-  // before revealing a secret. Check `session.authTime` after the callback.
+  // before revealing a secret. Check `isFreshLogin(session, ...)` after the
+  // callback. Sends `max_age` too (`maxAgeSeconds`, default 5 minutes).
   reauthenticate?: boolean;
+  // Sent as `max_age`: the provider must return `auth_time` and the callback
+  // fails with `exchange_failed` when it is missing or older than this.
+  maxAgeSeconds?: number;
 }
 
 export interface LoginStart {
@@ -101,12 +105,18 @@ export function describeAuthError(error: unknown): AuthErrorInfo | null {
 
 const DEFAULT_MAX_AGE = 14 * 24 * 60 * 60;
 const FLOW_MAX_AGE = 10 * 60;
+const REAUTHENTICATE_MAX_AGE = 5 * 60;
 
 interface Flow {
   state: string;
   nonce: string;
   verifier: string;
   returnTo: string;
+  maxAge?: number;
+}
+
+function isMaxAge(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
 function parseFlow(raw: string | undefined): Flow | null {
@@ -119,6 +129,7 @@ function parseFlow(raw: string | undefined): Flow | null {
     if (!fields.every((f) => typeof flow[f] === 'string' && flow[f])) {
       return null;
     }
+    if (flow['maxAge'] !== undefined && !isMaxAge(flow['maxAge'])) return null;
     return flow as unknown as Flow;
   } catch {
     return null;
@@ -232,13 +243,21 @@ export function createAuth(options: AuthConfig | (() => AuthConfig)): Auth {
     returnTo?: string | null,
     options: LoginOptions = {}
   ): Promise<LoginStart> {
+    const maxAge =
+      options.maxAgeSeconds ??
+      (options.reauthenticate ? REAUTHENTICATE_MAX_AGE : undefined);
+    if (maxAge !== undefined && !isMaxAge(maxAge)) {
+      throw new RangeError('maxAgeSeconds must be a non-negative integer');
+    }
+
     const config = await configuration();
     const verifier = client.randomPKCECodeVerifier();
     const flow: Flow = {
       state: client.randomState(),
       nonce: client.randomNonce(),
       verifier,
-      returnTo: safeReturnTo(returnTo)
+      returnTo: safeReturnTo(returnTo),
+      ...(maxAge !== undefined ? { maxAge } : {})
     };
 
     const url = client.buildAuthorizationUrl(config, {
@@ -248,7 +267,8 @@ export function createAuth(options: AuthConfig | (() => AuthConfig)): Auth {
       code_challenge_method: 'S256',
       state: flow.state,
       nonce: flow.nonce,
-      ...(options.reauthenticate ? { prompt: 'login' } : {})
+      ...(options.reauthenticate ? { prompt: 'login' } : {}),
+      ...(maxAge !== undefined ? { max_age: String(maxAge) } : {})
     });
 
     return {
@@ -316,7 +336,9 @@ export function createAuth(options: AuthConfig | (() => AuthConfig)): Auth {
         expectedState: flow.state,
         expectedNonce: flow.nonce,
         pkceCodeVerifier: flow.verifier,
-        idTokenExpected: true
+        idTokenExpected: true,
+        // Makes openid-client require `auth_time` and check it against max_age.
+        ...(flow.maxAge !== undefined ? { maxAge: flow.maxAge } : {})
       });
     } catch (error) {
       throw new AuthError('exchange_failed', { cause: error });
@@ -342,10 +364,7 @@ export function createAuth(options: AuthConfig | (() => AuthConfig)): Auth {
       sub: claims.sub,
       email: profile.email,
       name: profile.name,
-      authTime:
-        typeof claims.auth_time === 'number'
-          ? claims.auth_time
-          : Math.floor(Date.now() / 1000)
+      ...(isAuthTime(claims.auth_time) ? { authTime: claims.auth_time } : {})
     };
     const k = keys();
     const token = await signSession(session, k);

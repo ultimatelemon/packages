@@ -128,10 +128,12 @@ If a consumer needs the raw provider error (e.g. for a support ticket), read
 `readSession` checks signature, expiry, issuer and audience, and returns
 `null` on any doubt. It uses `jose` only, so a `proxy.ts` can call it.
 
-A session is `{ sub, email, name, authTime }`, where `sub` is the Zitadel
+A session is `{ sub, email, name, authTime? }`, where `sub` is the Zitadel
 user id and `authTime` (seconds) is when the user last entered credentials.
-Permissions do not belong in it: read them per request, so revoking access
-works immediately rather than when the token expires.
+`authTime` is the id_token's `auth_time` claim and is left out when the
+provider did not send a numeric one; it is never filled in with the login
+time. Permissions do not belong in it: read them per request, so revoking
+access works immediately rather than when the token expires.
 
 ### Claims at login
 
@@ -151,16 +153,48 @@ const roles = Object.keys(
 ### Sensitive actions
 
 Single sign-on can log a user in without asking for anything. Before showing
-a secret, require a recent `authTime` and otherwise send the user through
-Zitadel with `prompt=login`:
+a secret, require a recent login with `isFreshLogin` and otherwise send the
+user through Zitadel with `prompt=login`:
 
 ```ts
-const fresh = session.authTime > Date.now() / 1000 - 10 * 60;
-if (!fresh) {
+import { isFreshLogin } from '@ultimatelemon-eu/auth';
+
+if (!isFreshLogin(session, 10 * 60)) {
   const { url, cookie } = await auth.startLogin(next, { reauthenticate: true });
   // set cookie, redirect to url
 }
 ```
+
+`isFreshLogin(session, maxAgeSeconds)` is `false` for a session without
+`authTime`, so a provider that leaves out `auth_time` never passes as a fresh
+login.
+
+`reauthenticate: true` sends `prompt=login` and `max_age` (5 minutes, or
+`maxAgeSeconds`). `maxAgeSeconds` on its own sends only `max_age`. With
+`max_age` in the request the provider must return `auth_time`, and
+`finishLogin` fails with `exchange_failed` when it is missing or older than
+`max_age`. A plain `startLogin` sends neither, so whether `auth_time` is there
+depends on the provider.
+
+| Login option     | Sends                                       |
+| ---------------- | ------------------------------------------- |
+| `reauthenticate` | `prompt=login` and `max_age` (default 300)  |
+| `maxAgeSeconds`  | `max_age`, a non-negative integer (seconds) |
+
+### Upgrading to 2.0.0
+
+- `Session.authTime` is optional. Compare it through `isFreshLogin` instead of
+  `session.authTime > ...`.
+- `finishLogin` no longer sets `authTime` to the current time when the
+  id_token has no `auth_time`, `signSession` no longer defaults it to the
+  signing time, and `verifySession` no longer falls back to `iat`.
+- `reauthenticate: true` now also sends `max_age`; the callback fails with
+  `exchange_failed` when the provider returns no or a stale `auth_time`.
+- Sessions signed by 1.x may carry an invented `auth_time` (the login time,
+  when Zitadel sent none), which 2.x cannot tell from a real one. Such a
+  session passes `isFreshLogin(session, n)` for at most `n` seconds after that
+  1.x login, so the gap closes `n` seconds after the upgrade is deployed. To
+  close it at once, rotate `sessionSecret`, which signs everyone out.
 
 ## What it gets right
 

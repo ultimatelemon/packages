@@ -6,7 +6,8 @@ export interface Session {
   name: string | null;
   // When the user last entered credentials at the identity provider, in
   // seconds. With single sign-on this can be older than the session itself.
-  authTime: number;
+  // Undefined when the provider did not say: never treat that as fresh.
+  authTime?: number;
 }
 
 export interface SessionKeys {
@@ -26,15 +27,19 @@ function key(secret: string): Uint8Array {
   return new TextEncoder().encode(secret);
 }
 
+export function isAuthTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 export async function signSession(
-  session: Omit<Session, 'authTime'> & { authTime?: number },
+  session: Session,
   keys: SessionKeys,
   now: number = Math.floor(Date.now() / 1000)
 ): Promise<string> {
   return new SignJWT({
     email: session.email,
     name: session.name,
-    auth_time: session.authTime ?? now
+    ...(isAuthTime(session.authTime) ? { auth_time: session.authTime } : {})
   })
     .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
     .setSubject(session.sub)
@@ -65,10 +70,20 @@ export async function verifySession(
       sub: payload.sub,
       email,
       name: typeof name === 'string' && name ? name : null,
-      // Sessions signed by 1.0.0 have no auth_time; their iat is the login.
-      authTime: typeof authTime === 'number' ? authTime : (payload.iat ?? 0)
+      ...(isAuthTime(authTime) ? { authTime } : {})
     };
   } catch {
     return null;
   }
+}
+
+// True only when the user entered credentials at most `maxAgeSeconds` ago. A
+// session without an auth time is never fresh.
+export function isFreshLogin(
+  session: Pick<Session, 'authTime'>,
+  maxAgeSeconds: number,
+  now: number = Math.floor(Date.now() / 1000)
+): boolean {
+  const { authTime } = session;
+  return isAuthTime(authTime) && now - authTime <= maxAgeSeconds;
 }
