@@ -190,9 +190,11 @@ depends on the provider.
   signing time, and `verifySession` no longer falls back to `iat`.
 - `reauthenticate: true` now also sends `max_age`; the callback fails with
   `exchange_failed` when the provider returns no or a stale `auth_time`.
-- Sessions signed by 1.x may carry an invented `auth_time`. To drop them at
-  once, rotate `sessionSecret`; otherwise they expire after
-  `sessionMaxAgeSeconds`.
+- Sessions signed by 1.x may carry an invented `auth_time` (the login time,
+  when Zitadel sent none), which 2.x cannot tell from a real one. Such a
+  session passes `isFreshLogin(session, n)` for at most `n` seconds after that
+  1.x login, so the gap closes `n` seconds after the upgrade is deployed. To
+  close it at once, rotate `sessionSecret`, which signs everyone out.
 
 ## What it gets right
 
