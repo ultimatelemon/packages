@@ -1,4 +1,4 @@
-import { SignJWT } from 'jose';
+import { decodeJwt, SignJWT } from 'jose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('openid-client', async (importOriginal) => {
@@ -20,7 +20,8 @@ vi.mock('openid-client', async (importOriginal) => {
     // No default implementation: every test below that reaches this call
     // sets its own resolved/rejected value via
     // vi.mocked(client.authorizationCodeGrant).
-    authorizationCodeGrant: vi.fn()
+    authorizationCodeGrant: vi.fn(),
+    refreshTokenGrant: vi.fn()
   };
 });
 
@@ -789,6 +790,175 @@ describe('createAuth - insecure http gate', () => {
   });
 });
 
+describe('createAuth - tokens', () => {
+  function freshAuth(): ReturnType<typeof createAuth> {
+    return createAuth(() => ({
+      issuer: 'https://id.example',
+      clientId: 'id',
+      clientSecret: 'secret',
+      appUrl: 'https://app.example',
+      sessionSecret: 'x'.repeat(32),
+      cookiePrefix: 'cellar'
+    }));
+  }
+
+  const validFlowCookie = JSON.stringify({
+    state: 's',
+    nonce: 'n',
+    verifier: 'v',
+    returnTo: '/'
+  });
+
+  function grant(
+    extra: Record<string, unknown>
+  ): Awaited<ReturnType<typeof client.authorizationCodeGrant>> {
+    return {
+      access_token: 'access-token-value',
+      token_type: 'bearer',
+      ...extra,
+      claims: () => ({
+        iss: 'https://id.example',
+        sub: 'u1',
+        aud: 'id',
+        iat: 0,
+        exp: 0,
+        email: 'a@b.c'
+      })
+    } as unknown as Awaited<ReturnType<typeof client.authorizationCodeGrant>>;
+  }
+
+  function refreshed(
+    extra: Record<string, unknown>
+  ): Awaited<ReturnType<typeof client.refreshTokenGrant>> {
+    return {
+      access_token: 'new-access-token',
+      token_type: 'bearer',
+      ...extra
+    } as unknown as Awaited<ReturnType<typeof client.refreshTokenGrant>>;
+  }
+
+  function nowSeconds(): number {
+    return Math.floor(Date.now() / 1000);
+  }
+
+  async function login(extra: Record<string, unknown>): Promise<LoginResult> {
+    vi.mocked(client.authorizationCodeGrant).mockResolvedValueOnce(
+      grant(extra)
+    );
+    return freshAuth().finishLogin(
+      'https://app.example/api/auth/callback?code=x',
+      validFlowCookie
+    );
+  }
+
+  it('returns the tokens from finishLogin, with expiresAt from expires_in', async () => {
+    const before = nowSeconds();
+    const { tokens } = await login({
+      refresh_token: 'refresh-token-value',
+      expires_in: 3600
+    });
+    const after = nowSeconds();
+
+    expect(tokens).toMatchObject({
+      accessToken: 'access-token-value',
+      refreshToken: 'refresh-token-value'
+    });
+    expect(tokens.expiresAt).toBeGreaterThanOrEqual(before + 3600);
+    expect(tokens.expiresAt).toBeLessThanOrEqual(after + 3600);
+  });
+
+  it('leaves out refreshToken and expiresAt when the provider sends none', async () => {
+    const { tokens } = await login({});
+    expect(tokens).toEqual({ accessToken: 'access-token-value' });
+  });
+
+  it('never puts the tokens in the session cookie', async () => {
+    const result = await login({
+      refresh_token: 'refresh-token-value',
+      expires_in: 3600
+    });
+
+    for (const c of result.cookies) {
+      expect(c.value).not.toContain('access-token-value');
+      expect(c.value).not.toContain('refresh-token-value');
+    }
+    const session = result.cookies.find((c) => c.name.endsWith('_session'));
+    const payload = JSON.stringify(decodeJwt(session?.value ?? ''));
+    expect(payload).not.toContain('access-token-value');
+    expect(payload).not.toContain('refresh-token-value');
+    expect(result.session).toEqual({ sub: 'u1', email: 'a@b.c', name: null });
+  });
+
+  it('refreshes with the refresh token grant and takes a rotated refresh token', async () => {
+    const instance = freshAuth();
+    const refresh = vi.mocked(client.refreshTokenGrant);
+    refresh.mockClear();
+    refresh.mockResolvedValueOnce(
+      refreshed({ refresh_token: 'rotated', expires_in: 300 })
+    );
+
+    const before = nowSeconds();
+    const tokens = await instance.refreshTokens('old-refresh-token');
+    const after = nowSeconds();
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(refresh.mock.calls[0]?.[0]).toBeInstanceOf(client.Configuration);
+    expect(refresh.mock.calls[0]?.[1]).toBe('old-refresh-token');
+    expect(tokens).toMatchObject({
+      accessToken: 'new-access-token',
+      refreshToken: 'rotated'
+    });
+    expect(tokens.expiresAt).toBeGreaterThanOrEqual(before + 300);
+    expect(tokens.expiresAt).toBeLessThanOrEqual(after + 300);
+  });
+
+  it('keeps the refresh token it was given when the provider returns none', async () => {
+    vi.mocked(client.refreshTokenGrant).mockResolvedValueOnce(refreshed({}));
+    await expect(
+      freshAuth().refreshTokens('old-refresh-token')
+    ).resolves.toEqual({
+      accessToken: 'new-access-token',
+      refreshToken: 'old-refresh-token'
+    });
+  });
+
+  it('wraps a failed refresh as AuthError refresh_failed with the original error as cause', async () => {
+    const underlying = new Error('invalid_grant');
+    vi.mocked(client.refreshTokenGrant).mockRejectedValueOnce(underlying);
+
+    const promise = freshAuth().refreshTokens('old-refresh-token');
+    await expect(promise).rejects.toBeInstanceOf(AuthError);
+    await expect(promise).rejects.toMatchObject({
+      code: 'refresh_failed',
+      cause: underlying
+    });
+  });
+
+  it('reports discovery_failed, not refresh_failed, when discovery fails', async () => {
+    vi.mocked(client.discovery).mockRejectedValueOnce(
+      new Error('network down')
+    );
+    const refresh = vi.mocked(client.refreshTokenGrant);
+    refresh.mockClear();
+
+    await expect(
+      freshAuth().refreshTokens('old-refresh-token')
+    ).rejects.toMatchObject({ code: 'discovery_failed' });
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('propagates a throw from the consumer config function unwrapped', async () => {
+    const thrownError = new Error('consumer config exploded');
+    const instance = createAuth(() => {
+      throw thrownError;
+    });
+
+    const promise = instance.refreshTokens('old-refresh-token');
+    await expect(promise).rejects.toBe(thrownError);
+    await expect(promise).rejects.not.toBeInstanceOf(AuthError);
+  });
+});
+
 describe('describeAuthError', () => {
   it('returns name, code and message for an AuthError, and nothing else', () => {
     const error = new AuthError('no_identity');
@@ -815,6 +985,7 @@ describe('describeAuthError', () => {
     'flow_expired',
     'discovery_failed',
     'exchange_failed',
+    'refresh_failed',
     'no_identity',
     'profile_unreachable',
     'no_email'

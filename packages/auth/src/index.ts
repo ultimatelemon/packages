@@ -6,7 +6,8 @@ export type {
   AuthErrorInfo,
   LoginOptions,
   LoginResult,
-  LoginStart
+  LoginStart,
+  Tokens
 } from './auth.js';
 export type { CookieOptions, CookieToSet } from './cookies.js';
 export { safeReturnTo } from './return-to.js';

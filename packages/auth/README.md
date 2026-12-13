@@ -81,17 +81,17 @@ const session = await auth.readSession(
 );
 ```
 
-`startLogin` and `finishLogin` throw an `AuthError` with a `code` on a
-discovery failure: `discovery_failed`. `finishLogin` additionally throws
-`flow_expired`, `exchange_failed`, `no_identity`, `profile_unreachable` or
-`no_email`. Catch it in the login route and the callback and show a page
-instead of a stack trace.
+`startLogin`, `finishLogin` and `refreshTokens` throw an `AuthError` with a
+`code` on a discovery failure: `discovery_failed`. `finishLogin` additionally
+throws `flow_expired`, `exchange_failed`, `no_identity`, `profile_unreachable`
+or `no_email`, and `refreshTokens` throws `refresh_failed`. Catch it in the
+login route and the callback and show a page instead of a stack trace.
 
 A throw from your own `options` config function (e.g. a lazily-read missing
-env var) during `startLogin` or `finishLogin` is never wrapped as an
-`AuthError` — it propagates as-is. `finishLogin` can likewise propagate a raw
-`TypeError` from a malformed `request.url`; `startLogin` never reads the
-request, so that case doesn't apply there.
+env var) during `startLogin`, `finishLogin` or `refreshTokens` is never
+wrapped as an `AuthError`: it propagates as-is. `finishLogin` can likewise
+propagate a raw `TypeError` from a malformed `request.url`; `startLogin` never
+reads the request, so that case doesn't apply there.
 
 `readSession` only swallows problems with the _session itself_ — a
 missing/malformed/expired/forged token, or a `sessionSecret` shorter than 32
@@ -100,11 +100,11 @@ swallow a throw from your own `options` config function: `readSession` reads
 your config synchronously before it ever looks at the token, so that throw
 escapes immediately, not even as a rejected promise.
 
-The original error from the identity provider is in `cause` — for
-`exchange_failed` and `profile_unreachable` that can be a token-endpoint
-response or userinfo claims (email, sub). Don't log or render `cause` (or the
-whole `AuthError`, which carries it) as-is. Use `describeAuthError()` for a
-safe summary instead:
+The original error from the identity provider is in `cause`: for
+`exchange_failed`, `refresh_failed` and `profile_unreachable` that can be a
+token-endpoint response or userinfo claims (email, sub). Don't log or render
+`cause` (or the whole `AuthError`, which carries it) as-is. Use
+`describeAuthError()` for a safe summary instead:
 
 ```ts
 import { describeAuthError } from '@ultimatelemon-eu/auth';
@@ -148,6 +148,33 @@ const { claims } = await auth.finishLogin(request.url, flowCookie);
 const roles = Object.keys(
   (claims['urn:zitadel:iam:org:project:roles'] as object | undefined) ?? {}
 );
+```
+
+### Calling an API as the user
+
+`finishLogin` also returns `tokens`: `{ accessToken, refreshToken?,
+expiresAt? }`, with `expiresAt` in epoch seconds (left out when the provider
+sends no `expires_in`). Send `accessToken` as `Authorization: Bearer` to your
+own API. The package never puts tokens in the session cookie and never stores
+them; where they live is up to the app.
+
+- Ask for `offline_access` to get a refresh token, and for the Zitadel
+  audience scope so the API accepts the token, through `scope`:
+  `'openid profile email offline_access urn:zitadel:iam:org:project:id:<project id>:aud'`.
+- Keep the tokens server-side, or in an encrypted httpOnly cookie. Never hand
+  them to client JavaScript and never log them.
+- Refresh shortly before `expiresAt` with
+  `auth.refreshTokens(tokens.refreshToken)`. It returns new tokens; when the
+  provider does not rotate the refresh token, the result carries the one you
+  passed in. Store the result in place of the old tokens. A failed refresh
+  throws `refresh_failed`: send the user through `startLogin` again.
+
+```ts
+const soon = Date.now() / 1000 + 60;
+if (tokens.refreshToken && tokens.expiresAt && tokens.expiresAt < soon) {
+  tokens = await auth.refreshTokens(tokens.refreshToken);
+  // store tokens again
+}
 ```
 
 ### Sensitive actions

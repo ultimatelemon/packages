@@ -40,6 +40,13 @@ export interface LoginStart {
   cookie: CookieToSet;
 }
 
+export interface Tokens {
+  accessToken: string;
+  refreshToken?: string;
+  // Epoch seconds.
+  expiresAt?: number;
+}
+
 export interface LoginResult {
   session: Session;
   // The id_token claims, for a one-off decision at login such as mapping
@@ -47,6 +54,7 @@ export interface LoginResult {
   claims: Record<string, unknown>;
   returnTo: string;
   cookies: CookieToSet[];
+  tokens: Tokens;
 }
 
 export interface Auth {
@@ -60,6 +68,7 @@ export interface Auth {
     flowCookieValue: string | undefined
   ) => Promise<LoginResult>;
   readSession: (token: string | null | undefined) => Promise<Session | null>;
+  refreshTokens: (refreshToken: string) => Promise<Tokens>;
   logoutCookies: () => CookieToSet[];
   flowCookieName: () => string;
 }
@@ -68,6 +77,7 @@ export type AuthErrorCode =
   | 'flow_expired'
   | 'discovery_failed'
   | 'exchange_failed'
+  | 'refresh_failed'
   | 'no_identity'
   | 'profile_unreachable'
   | 'no_email';
@@ -134,6 +144,21 @@ function parseFlow(raw: string | undefined): Flow | null {
   } catch {
     return null;
   }
+}
+
+function toTokens(
+  response: client.TokenEndpointResponse,
+  previousRefreshToken?: string
+): Tokens {
+  const refreshToken = response.refresh_token ?? previousRefreshToken;
+  const expiresIn = response.expires_in;
+  return {
+    accessToken: response.access_token,
+    ...(refreshToken ? { refreshToken } : {}),
+    ...(typeof expiresIn === 'number' && Number.isFinite(expiresIn)
+      ? { expiresAt: Math.floor(Date.now() / 1000) + expiresIn }
+      : {})
+  };
 }
 
 function text(source: Record<string, unknown>, key: string): string | null {
@@ -376,8 +401,21 @@ export function createAuth(options: AuthConfig | (() => AuthConfig)): Auth {
       cookies: [
         cookie(flowCookieName(), '', 0),
         cookie(sessionCookieName(), token, k.maxAgeSeconds)
-      ]
+      ],
+      tokens: toTokens(tokens)
     };
+  }
+
+  async function refreshTokens(refreshToken: string): Promise<Tokens> {
+    const config = await configuration();
+    let response: client.TokenEndpointResponse;
+    try {
+      response = await client.refreshTokenGrant(config, refreshToken);
+    } catch (error) {
+      throw new AuthError('refresh_failed', { cause: error });
+    }
+    // Providers may keep the refresh token instead of rotating it.
+    return toTokens(response, refreshToken);
   }
 
   return {
@@ -386,6 +424,7 @@ export function createAuth(options: AuthConfig | (() => AuthConfig)): Auth {
     startLogin,
     finishLogin,
     readSession: (token) => verifySession(token, keys()),
+    refreshTokens,
     logoutCookies: () => [
       cookie(sessionCookieName(), '', 0),
       cookie(flowCookieName(), '', 0)
