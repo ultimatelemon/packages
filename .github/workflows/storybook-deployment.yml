@@ -21,6 +21,7 @@ jobs:
     permissions:
       contents: read
 
+  # k8s-hel runs a new :latest within a minute of the push.
   publish:
     needs: quality
     uses: ultimatelemon/shared-actions/.github/workflows/docker-publish.yml@v1
@@ -30,14 +31,3 @@ jobs:
     with:
       image: ghcr.io/ultimatelemon/ui-storybook
       dockerfile: packages/ui/Dockerfile
-
-  deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: publish
-    permissions:
-      contents: read
-    uses: ultimatelemon/shared-actions/.github/workflows/dokploy-deploy.yml@v1
-    with:
-      url: https://ui.ultimatelemon.eu
-    secrets:
-      webhook-url: ${{ secrets.DOKPLOY_STORYBOOK_DEPLOY_URL }}

@@ -32,8 +32,9 @@ npm test              # vitest per package
 - `code-quality.yml`: pull requests, pushes to `main`, and `workflow_call`.
 - `publish.yml` (`Publish`): npm releases.
 - `storybook-deployment.yml`: `packages/ui` Storybook image to
-  `ghcr.io/ultimatelemon/ui-storybook`, deployed by Dokploy to
-  `ui.ultimatelemon.eu` (secret `DOKPLOY_STORYBOOK_DEPLOY_URL`).
+  `ghcr.io/ultimatelemon/ui-storybook:latest` (nginx on port 8080). The console
+  (App `storybook` in project `ultimatelemon` on k8s-hel) runs it on
+  `ui.ultimatelemon.eu` within a minute of the push.
 
 ## Quirks
 
