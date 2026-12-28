@@ -31,10 +31,9 @@ npm test              # vitest per package
 
 - `code-quality.yml`: pull requests, pushes to `main`, and `workflow_call`.
 - `publish.yml` (`Publish`): npm releases.
-- `storybook-deployment.yml`: `packages/ui` Storybook image to
-  `ghcr.io/ultimatelemon/ui-storybook:latest` (nginx on port 8080). The console
-  (App `storybook` in project `ultimatelemon` on k8s-hel) runs it on
-  `ui.ultimatelemon.eu` within a minute of the push.
+
+ulcloud builds `packages/ui/Dockerfile` (Storybook, App `storybook` in project
+`ultimatelemon`) from `main` on every push and serves it on `ui.ultimatelemon.eu`.
 
 ## Quirks
 

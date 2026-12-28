@@ -104,8 +104,8 @@ needs an icon takes it as a child or prop.
 
 ## Storybook
 
-Live at <https://ui.ultimatelemon.eu>, rebuilt on every push to `packages/ui/`
-(`.github/workflows/storybook-deployment.yml`). Locally:
+Live at <https://ui.ultimatelemon.eu>, built by ulcloud on every push to
+`main`. Locally:
 
 ```bash
 npm run storybook --workspace @ultimatelemon-eu/ui
