@@ -5,6 +5,7 @@ import {
   randomBytes,
   timingSafeEqual
 } from 'node:crypto';
+import { kmsDecrypt } from './kms.js';
 
 const ALGORITHM = 'aes-256-gcm';
 const VERSION = 'v1';
@@ -18,7 +19,11 @@ let cached: { raw: string; key: Buffer } | null = null;
 // On globalThis, not in module scope: Next.js bundles instrumentation and route
 // handlers separately, each with its own copy of this module.
 const UNWRAPPED = Symbol.for('@ultimatelemon-eu/crypto.unwrappedKey');
-const store = globalThis as { [UNWRAPPED]?: Buffer };
+const UNWRAPPING = Symbol.for('@ultimatelemon-eu/crypto.unwrapping');
+const store = globalThis as {
+  [UNWRAPPED]?: Buffer;
+  [UNWRAPPING]?: Promise<void>;
+};
 
 // Read on first use, not at import, so builds without secrets still work.
 function key(): Buffer {
@@ -61,6 +66,8 @@ const KMS_ENV = [
  * Unwraps ENCRYPTION_KEY_WRAPPED with Infisical KMS and keeps the key in
  * memory for encrypt/decrypt. Call once at startup, before serving requests.
  * Does nothing when ENCRYPTION_KEY is set, so a plain key still works.
+ * Retries while Infisical is away and rejects after at most 90 seconds, or at
+ * once when Infisical refuses. Concurrent calls share one attempt.
  */
 export async function loadEncryptionKey(): Promise<void> {
   if (process.env.ENCRYPTION_KEY) {
@@ -77,52 +84,35 @@ export async function loadEncryptionKey(): Promise<void> {
     );
   }
   const env = process.env as Record<(typeof KMS_ENV)[number], string>;
-  const base = env.INFISICAL_KMS_URL.replace(/\/+$/, '');
-
-  const { accessToken } = await kmsPost<{ accessToken: string }>(
-    `${base}/api/v1/auth/universal-auth/login`,
-    {
-      clientId: env.INFISICAL_KMS_CLIENT_ID,
-      clientSecret: env.INFISICAL_KMS_CLIENT_SECRET
-    },
-    'login'
-  );
-  const { plaintext } = await kmsPost<{ plaintext: string }>(
-    `${base}/api/v1/kms/keys/${encodeURIComponent(env.INFISICAL_KMS_KEY_ID)}/decrypt`,
-    { ciphertext: wrapped },
-    'decrypt',
-    accessToken
-  );
-  store[UNWRAPPED] = parseKey(plaintext, 'The unwrapped key');
-}
-
-async function kmsPost<T>(
-  url: string,
-  body: object,
-  step: string,
-  token?: string
-): Promise<T> {
-  const headers: Record<string, string> = {
-    'content-type': 'application/json'
-  };
-  if (token) headers.authorization = `Bearer ${token}`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000)
-  });
-  if (!res.ok) {
-    const detail = await res
-      .json()
-      .then((b: unknown) => (b as { message?: unknown } | null)?.message)
-      .catch(() => undefined);
+  const url = env.INFISICAL_KMS_URL.replace(/\/+$/, '');
+  if (!isPlainHttpUrl(url)) {
     throw new Error(
-      `Infisical KMS ${step} failed: ${res.status}${typeof detail === 'string' ? ` ${detail}` : ''}`
+      'INFISICAL_KMS_URL must be an http or https URL without credentials'
     );
   }
-  return (await res.json()) as T;
+
+  store[UNWRAPPING] ??= kmsDecrypt(
+    {
+      url,
+      clientId: env.INFISICAL_KMS_CLIENT_ID,
+      clientSecret: env.INFISICAL_KMS_CLIENT_SECRET,
+      keyId: env.INFISICAL_KMS_KEY_ID
+    },
+    wrapped
+  )
+    .then((plaintext) => {
+      store[UNWRAPPED] = parseKey(plaintext, 'The unwrapped key');
+    })
+    .finally(() => {
+      delete store[UNWRAPPING];
+    });
+  return store[UNWRAPPING];
+}
+
+function isPlainHttpUrl(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const { protocol, username, password } = new URL(value);
+  return /^https?:$/.test(protocol) && !username && !password;
 }
 
 export interface SealOptions {
