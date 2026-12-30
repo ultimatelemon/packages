@@ -51,8 +51,14 @@ export async function register(): Promise<void> {
 
 Until `loadEncryptionKey()` has resolved, `encrypt` and `decrypt` throw. A
 plain `ENCRYPTION_KEY` wins when both are set and needs no call, so moving
-back is a matter of setting it again. If Infisical is down at startup the app
-does not start; running instances are unaffected.
+back is a matter of setting it again.
+
+While Infisical is away (no answer, a 5xx, a 429, or a 4xx other than 401 from
+a proxy in front of it) `loadEncryptionKey()` retries every few seconds and
+logs that once. It rejects after at most 90 seconds, so give the app a startup probe of
+120 seconds or more. What Infisical itself refuses, such as wrong credentials,
+rejects at once: a few refused logins lock the identity out. Running instances
+are unaffected.
 
 Wrapping an existing key keeps every sealed value readable, nothing is
 re-encrypted. `plaintext` is the `ENCRYPTION_KEY` value as is:
