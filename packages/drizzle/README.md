@@ -138,6 +138,8 @@ This covers `db`, prepared statements, `getPool().query()` and clients from
   row while the old one still works: a full backlog, or a firewall that drops
   new connections. Set it to 0 where that can last longer than half a minute
   during a query you cannot repeat.
+- With a name that has several addresses, a last one that stays silent counts as
+  no answer, even when another one refuses.
 - A server that is gone from the app's own network often gives an error that
   there is no route instead of silence. That closes nothing: the queries wait
   until the address answers again, as after a failover, or the kernel gives up.
