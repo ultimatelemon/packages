@@ -25,8 +25,11 @@ export interface FakePostgres {
   slowMs: number;
   /** Waits this long after every chunk it reads. */
   readPauseMs: number;
-  /** Given the number of the connection attempt; true gets no TCP answer. */
-  unreachable: (attempt: number) => boolean;
+  /**
+   * Given the number of the connection attempt; true gets no TCP answer, a code
+   * fails with it at once.
+   */
+  unreachable: (attempt: number) => boolean | string;
   /** For the pool's `stream` option, which `unreachable` needs. */
   stream: () => Socket;
   /** Answers the question about the backends with an error or other rows. */
@@ -268,6 +271,9 @@ export async function fakePostgres(): Promise<FakePostgres> {
       const lost = fake.unreachable(attempts);
       socket.connect = (...args: unknown[]): Socket => {
         if (!lost) return connect(...args);
+        if (typeof lost === 'string') {
+          return socket.destroy(Object.assign(new Error(lost), { code: lost }));
+        }
         Object.assign(socket, { connecting: true });
         return socket;
       };

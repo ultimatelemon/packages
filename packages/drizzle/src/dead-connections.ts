@@ -8,7 +8,6 @@ import type { Socket } from 'node:net';
 const MAX_STEP_MS = 5000;
 // In a row, and up to a minute: an overloaded server looks the same.
 const UNANSWERED_PROBES = 6;
-const NO_ROUTE = ['ETIMEDOUT', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH'];
 
 interface Handle {
   writeQueueSize?: number;
@@ -18,7 +17,7 @@ interface Handle {
 // `pg` does not type or document these. A client without them is not watched.
 interface Internals {
   connection?: {
-    stream?: Socket & { _handle?: Handle | null };
+    stream?: Socket & { _handle?: Handle | null; encrypted?: boolean };
     prependListener?: (event: string, listener: () => void) => void;
   };
   processID?: unknown;
@@ -78,12 +77,14 @@ function isSilent(entry: Watched, limitMs: number): boolean {
   const { bytesRead, bytesWritten } = stream;
   // bytesWritten counts a large query at once; the queue shows it leaving. With
   // TLS only the TCP handle below it does.
-  const handle = stream._handle?._parent ?? stream._handle;
-  const queued = handle?.writeQueueSize ?? 0;
+  const handle = stream.encrypted ? stream._handle?._parent : stream._handle;
+  const queued = handle?.writeQueueSize;
   const progress = `${bytesRead}/${bytesWritten}/${queued}`;
   if (
     progress !== entry.progress ||
     bytesWritten === entry.writtenWhenReady ||
+    // Node does not tell the queue: what it still holds may be on its way.
+    (queued === undefined && stream.writableLength > 0) ||
     stream.isPaused()
   ) {
     entry.progress = progress;
@@ -113,7 +114,7 @@ async function findGone(
   });
   probe.on('error', () => {});
   const internals = probe as unknown as Internals;
-  let noRoute = false;
+  let noAnswer = false;
   let resolved = isIP(probe.host) !== 0;
   internals.connection?.stream?.once('lookup', () => {
     resolved = true;
@@ -122,7 +123,7 @@ async function findGone(
   const timer = setTimeout(() => {
     const stream = internals.connection?.stream;
     // Once connected, the host is up and only slow: no proof of anything.
-    noRoute = resolved && stream?.connecting === true;
+    noAnswer = resolved && stream?.connecting === true;
     stream?.destroy();
   }, timeoutMs).unref();
   probe.once('end', () => clearTimeout(timer));
@@ -143,9 +144,10 @@ async function findGone(
       .filter((row) => !row.state?.startsWith('idle'))
       .map((row) => row.pid);
     return new Set(pids.filter((pid) => !busy.includes(pid)));
-  } catch (error: unknown) {
-    const { code } = error as { code?: string };
-    return noRoute || NO_ROUTE.includes(code ?? '') ? 'unanswered' : 'unknown';
+  } catch {
+    // Not by the error: a firewall or one of several addresses gives
+    // EHOSTUNREACH or ETIMEDOUT at once while the server is fine.
+    return noAnswer ? 'unanswered' : 'unknown';
   } finally {
     void probe.end().catch(() => {});
   }
@@ -160,6 +162,10 @@ export function closeDeadConnections(
   limitMs: number,
   name: string
 ): void {
+  // `pg` also takes a socket here, which the probe would share with the query.
+  const { stream } = pool.options as { stream?: unknown };
+  if (stream && typeof stream !== 'function') return;
+
   const stepMs = Math.min(limitMs / 3, MAX_STEP_MS);
   const entries = new Set<Watched>();
   let timer: ReturnType<typeof setInterval> | undefined;

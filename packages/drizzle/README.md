@@ -119,11 +119,11 @@ statement_timeout` and queries that wait for each other on one client are safe.
   `console.warn`. Its queries reject with `Database connection went silent` (in
   `cause`, through Drizzle) and the pool has its place back, after 20 to 30
   seconds.
-- **No connection to the server, six times in a row** (nothing answers the TCP
-  handshake, or there is no route): the same, within a minute and a half. A
-  connection that does come about starts the count again.
-- **Anything else** (an error from Postgres, a slow login, a refused connection, DNS,
-  TLS, a state it may not see) proves nothing, and the connection stays.
+- **No answer to the TCP handshake, six times in a row:** the same, within a
+  minute and a half. Any other outcome starts the count again.
+- **Anything else** (an error from Postgres, a slow login, a refused connection,
+  an error that there is no route, DNS, TLS, a state it may not see) proves
+  nothing, and the connection stays.
 
 This covers `db`, prepared statements, `getPool().query()` and clients from
 `getPool().connect()`; those last ones you still release yourself.
@@ -134,8 +134,15 @@ This covers `db`, prepared statements, `getPool().query()` and clients from
   that is slow. Its queries keep waiting until it answers again, or until its
   machine goes down and the kernel gives up. The same goes for a proxy in front
   of a dead server.
+- A live query is closed when new connections get no TCP answer six times in a
+  row while the old one still works: a full backlog, or a firewall that drops
+  new connections. Set it to 0 where that can last longer than half a minute
+  during a query you cannot repeat.
+- A server that is gone from the app's own network often gives an error that
+  there is no route instead of silence. That closes nothing: the queries wait
+  until the address answers again, as after a failover, or the kernel gives up.
 - Behind a pooler such as PgBouncer the server cannot be asked about a
-  connection, so only the six missing connections count.
+  connection, so only the six missing answers count.
 - A large query on its way counts as progress, but only in steps: the kernel
   takes it from Node in pieces and may hold up to a few megabytes. On a line that
   needs more than 20 seconds for one piece, set a higher limit.
@@ -144,6 +151,7 @@ This covers `db`, prepared statements, `getPool().query()` and clients from
 - Set it to 0 when one address leads to several Postgres servers, such as a
   Service in front of replicas: another server does not know the query, and one
   that is silent for longer than the limit would be closed.
+- A pool whose `stream` option is a socket instead of a function is not watched.
 - It reads fields of `pg` that are not documented. Without them, as with
   `pg-native`, it does nothing.
 

@@ -1,5 +1,5 @@
 import { EventEmitter } from 'node:events';
-import { connect, createServer } from 'node:net';
+import { connect, createServer, Socket } from 'node:net';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 import { sql } from 'drizzle-orm';
@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createDb } from './client.js';
 import { fakePostgres, fakeSsl } from './fake-postgres.test-helper.js';
 
-import type { AddressInfo, Socket } from 'node:net';
+import type { AddressInfo } from 'node:net';
 import type { MockInstance } from 'vitest';
 import type { CreateDbOptions, DbClient } from './client.js';
 import type { FakePostgres } from './fake-postgres.test-helper.js';
@@ -258,6 +258,67 @@ describe('a server that goes silent', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it('leaves a query alone while the probe fails at once without a route', async () => {
+    let probes = 0;
+    fake.unreachable = (attempt) => {
+      probes = attempt - 1;
+      return probes > 0 && 'EHOSTUNREACH';
+    };
+    const { db } = open(fake.url, { pool: { max: 2, stream: fake.stream } });
+    fake.slowMs = 2000;
+    expect(await outcome(db.execute(sql`select slow`))).toBe('ok');
+    expect(probes).toBeGreaterThan(6);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('leaves a query alone while one address is silent and the other refuses', async () => {
+    const codes: unknown[] = [];
+    let first = true;
+    const stream = (): Socket => {
+      const socket = new Socket();
+      if (first) {
+        first = false;
+        return socket;
+      }
+      const dial = socket.connect.bind(socket);
+      socket.on('error', (error) =>
+        codes.push((error as { code?: string }).code)
+      );
+      socket.connect = (port: unknown): Socket =>
+        dial({
+          port: Number(port),
+          host: 'two.invalid',
+          autoSelectFamily: true,
+          autoSelectFamilyAttemptTimeout: 10,
+          lookup: (_host, _options, done) => {
+            done(null, [
+              { address: '192.0.2.1', family: 4 },
+              { address: '::1', family: 6 }
+            ]);
+          }
+        });
+      return socket;
+    };
+    const { db } = open(fake.url, { pool: { max: 2, stream } });
+    fake.slowMs = 2000;
+    expect(await outcome(db.execute(sql`select slow`))).toBe('ok');
+    expect(codes.length).toBeGreaterThan(6);
+    expect(codes[0]).toBe('ETIMEDOUT');
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('does not watch a pool that was given one socket', async () => {
+    const socket = new Socket();
+    const { getPool } = open(fake.url, {
+      // Not in the types, but `pg` takes it.
+      pool: { max: 1, stream: socket as unknown as () => Socket }
+    });
+    fake.slowMs = 1500;
+    expect(await outcome(getPool().query('select slow'))).toBe('ok');
+    expect(fake.probes).toHaveLength(0);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('keeps a finding while the next probes get no connection', async () => {
     let probes = 0;
     fake.unreachable = (attempt) => {
@@ -273,35 +334,36 @@ describe('a server that goes silent', () => {
   });
 
   it.each([
-    ['', undefined, 10],
+    ['', undefined, 10, []],
     // Arrives in pieces a quarter of the size.
-    [' over TLS', fakeSsl, 2]
+    [' over TLS', fakeSsl, 2, []],
+    [' without the size of the queue', undefined, 10, ['writeQueueSize']],
+    [' over TLS without the handle below', fakeSsl, 2, ['_parent']]
   ])(
     'leaves a large query%s alone while it is still on its way',
-    async (_name, ssl, readPauseMs) => {
-      let socket: Socket | undefined;
+    async (_name, ssl, readPauseMs, missing) => {
       // The queue shrinks in steps, which must stay well below the limit.
       const deadConnectionMs = 2 * LIMIT_MS;
       const { getPool } = open(fake.url, {
         deadConnectionMs,
         pool: {
           max: 1,
-          ssl,
-          stream: () => {
-            const stream = fake.stream();
-            socket ??= stream;
-            return stream;
-          }
+          ssl
         }
       });
       const own = await getPool().connect();
-      const handle = (
-        socket as unknown as { _handle: { writeQueueSize: number } }
-      )._handle;
+      const { stream } = (
+        own as unknown as {
+          connection: { stream: Socket & { _handle: object } };
+        }
+      ).connection;
+      for (const name of missing) {
+        Object.defineProperty(stream._handle, name, { value: undefined });
+      }
       fake.readPauseMs = readPauseMs;
       const startedAt = Date.now();
       const query = outcome(own.query(`select '${'x'.repeat(24_000_000)}'`));
-      await vi.waitUntil(() => handle.writeQueueSize === 0, {
+      await vi.waitUntil(() => stream.writableLength === 0, {
         timeout: 15_000,
         interval: 5
       });
