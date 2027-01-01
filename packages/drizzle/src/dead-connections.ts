@@ -1,3 +1,5 @@
+import { isIP } from 'node:net';
+
 import { Client } from 'pg';
 
 import type { Pool, PoolClient } from 'pg';
@@ -8,20 +10,27 @@ const MAX_STEP_MS = 5000;
 const UNANSWERED_PROBES = 6;
 const NO_ROUTE = ['ETIMEDOUT', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH'];
 
+interface Handle {
+  writeQueueSize?: number;
+  _parent?: Handle | null;
+}
+
 // `pg` does not type or document these. A client without them is not watched.
 interface Internals {
   connection?: {
-    stream?: Socket;
+    stream?: Socket & { _handle?: Handle | null };
     prependListener?: (event: string, listener: () => void) => void;
   };
   processID?: unknown;
 }
 
+type Stream = NonNullable<NonNullable<Internals['connection']>['stream']>;
+
 interface Watched {
   pid: number;
-  stream: () => Socket;
+  stream: () => Stream;
   writtenWhenReady: number;
-  bytes: number;
+  progress: string;
   since: number;
   suspect: boolean;
 }
@@ -47,9 +56,9 @@ function watched(client: PoolClient): Watched | undefined {
   }
   const entry: Watched = {
     pid: processID,
-    stream: () => connection.stream as Socket,
+    stream: () => connection.stream as Stream,
     writtenWhenReady: stream.bytesWritten,
-    bytes: -1,
+    progress: '',
     since: 0,
     suspect: false
   };
@@ -60,12 +69,24 @@ function watched(client: PoolClient): Watched | undefined {
   return entry;
 }
 
-/** Whether the client has waited `limitMs` for an answer without a byte. */
+/**
+ * Whether the client has waited `limitMs` for an answer without a byte. A
+ * paused stream has a reader that is behind, so its answer may be there.
+ */
 function isSilent(entry: Watched, limitMs: number): boolean {
-  const { bytesRead, bytesWritten } = entry.stream();
-  const bytes = bytesRead + bytesWritten;
-  if (bytes !== entry.bytes || bytesWritten === entry.writtenWhenReady) {
-    entry.bytes = bytes;
+  const stream = entry.stream();
+  const { bytesRead, bytesWritten } = stream;
+  // bytesWritten counts a large query at once; the queue shows it leaving. With
+  // TLS only the TCP handle below it does.
+  const handle = stream._handle?._parent ?? stream._handle;
+  const queued = handle?.writeQueueSize ?? 0;
+  const progress = `${bytesRead}/${bytesWritten}/${queued}`;
+  if (
+    progress !== entry.progress ||
+    bytesWritten === entry.writtenWhenReady ||
+    stream.isPaused()
+  ) {
+    entry.progress = progress;
     entry.since = Date.now();
     entry.suspect = false;
   }
@@ -92,11 +113,17 @@ async function findGone(
   });
   probe.on('error', () => {});
   const internals = probe as unknown as Internals;
-  let timedOut = false;
+  let noRoute = false;
+  let resolved = isIP(probe.host) !== 0;
+  internals.connection?.stream?.once('lookup', () => {
+    resolved = true;
+  });
   // Also ends the goodbye below when nobody answers it.
   const timer = setTimeout(() => {
-    timedOut = true;
-    internals.connection?.stream?.destroy();
+    const stream = internals.connection?.stream;
+    // Once connected, the host is up and only slow: no proof of anything.
+    noRoute = resolved && stream?.connecting === true;
+    stream?.destroy();
   }, timeoutMs).unref();
   probe.once('end', () => clearTimeout(timer));
   try {
@@ -118,7 +145,7 @@ async function findGone(
     return new Set(pids.filter((pid) => !busy.includes(pid)));
   } catch (error: unknown) {
     const { code } = error as { code?: string };
-    return timedOut || NO_ROUTE.includes(code ?? '') ? 'unanswered' : 'unknown';
+    return noRoute || NO_ROUTE.includes(code ?? '') ? 'unanswered' : 'unknown';
   } finally {
     void probe.end().catch(() => {});
   }
@@ -166,7 +193,8 @@ export function closeDeadConnections(
         );
         entry.stream().destroy(new Error('Database connection went silent'));
       }
-      entry.suspect = gone;
+      // Without an answer an earlier finding still stands.
+      if (answer instanceof Set) entry.suspect = gone;
     }
   }
 

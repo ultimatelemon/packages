@@ -1,6 +1,8 @@
-import { createServer } from 'node:net';
+import { createServer, Socket } from 'node:net';
+import { createServer as createTlsServer } from 'node:tls';
 
-import type { AddressInfo, Socket } from 'node:net';
+import type { AddressInfo } from 'node:net';
+import type { ConnectionOptions } from 'node:tls';
 
 export interface FakeConnection {
   pid: number;
@@ -21,6 +23,12 @@ export interface FakePostgres {
   /** Leaves every connection without an answer, new ones too. */
   deaf: boolean;
   slowMs: number;
+  /** Waits this long after every chunk it reads. */
+  readPauseMs: number;
+  /** Given the number of the connection attempt; true gets no TCP answer. */
+  unreachable: (attempt: number) => boolean;
+  /** For the pool's `stream` option, which `unreachable` needs. */
+  stream: () => Socket;
   /** Answers the question about the backends with an error or other rows. */
   probeError?: string;
   hideProbe: boolean;
@@ -29,6 +37,18 @@ export interface FakePostgres {
   stopListening: () => void;
   close: () => void;
 }
+
+// A shared key, so that the tests need no certificate.
+const PSK = { ciphers: 'PSK', maxVersion: 'TLSv1.2' } as const;
+const PSK_KEY = Buffer.from('fake-postgres');
+const SSL_REQUEST = Buffer.from([0, 0, 0, 8, 4, 210, 22, 47]);
+
+/** For the pool's `ssl` option. */
+export const fakeSsl: ConnectionOptions = {
+  ...PSK,
+  pskCallback: () => ({ psk: PSK_KEY, identity: 'test' }),
+  checkServerIdentity: () => undefined
+};
 
 function message(type: string, ...parts: Buffer[]): Buffer {
   const body = Buffer.concat(parts);
@@ -87,10 +107,11 @@ export async function fakePostgres(): Promise<FakePostgres> {
   const sockets = new Set<Socket>();
   let nextPid = 100;
   let probing = 0;
+  let attempts = 0;
   let maxProbing = 0;
   let sendLate = (): void => {};
 
-  const server = createServer((socket) => {
+  const accept = (socket: Socket): void => {
     sockets.add(socket);
     const connection: FakeConnection = {
       pid: nextPid++,
@@ -100,6 +121,9 @@ export async function fakePostgres(): Promise<FakePostgres> {
       state: 'idle'
     };
     let buffer: Buffer = Buffer.alloc(0);
+    let chunks: Buffer[] = [];
+    let size = 0;
+    let needed = 0;
     socket.on('error', () => {});
     socket.on('close', () => {
       sockets.delete(socket);
@@ -182,13 +206,32 @@ export async function fakePostgres(): Promise<FakePostgres> {
     }
 
     socket.on('data', (data) => {
-      buffer = Buffer.concat([buffer, data as Buffer]);
+      if (fake.readPauseMs > 0) {
+        socket.pause();
+        setTimeout(() => socket.resume(), fake.readPauseMs);
+      }
+      chunks.push(data as Buffer);
+      size += data.length;
+      if (size < needed) return;
+      buffer = Buffer.concat([buffer, ...chunks]);
+      chunks = [];
+      size = 0;
+      needed = 0;
       while (buffer.length >= 5) {
         const started = connection.startup !== '';
         const length = buffer.readInt32BE(started ? 1 : 0) + (started ? 1 : 0);
-        if (buffer.length < length) return;
+        if (buffer.length < length) {
+          needed = length - buffer.length;
+          return;
+        }
         const packet = buffer.subarray(0, length);
         buffer = buffer.subarray(length);
+        if (!started && packet.equals(SSL_REQUEST)) {
+          socket.removeAllListeners('data');
+          socket.write('S');
+          tlsServer.emit('connection', socket);
+          return;
+        }
         if (!started) start(packet.subarray(8));
         else if (fake.deaf || connection.silent) continue;
         else if (packet[0] === 0x51)
@@ -196,7 +239,12 @@ export async function fakePostgres(): Promise<FakePostgres> {
         else if (packet[0] === 0x58) socket.end();
       }
     });
-  });
+  };
+  const server = createServer(accept);
+  const tlsServer = createTlsServer(
+    { ...PSK, pskCallback: () => PSK_KEY },
+    accept
+  );
 
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', resolve);
@@ -209,6 +257,22 @@ export async function fakePostgres(): Promise<FakePostgres> {
     maxProbes: () => maxProbing,
     deaf: false,
     slowMs: 0,
+    readPauseMs: 0,
+    unreachable: () => false,
+    stream: () => {
+      const socket = new Socket();
+      const connect = socket.connect.bind(socket) as (
+        ...args: unknown[]
+      ) => Socket;
+      attempts += 1;
+      const lost = fake.unreachable(attempts);
+      socket.connect = (...args: unknown[]): Socket => {
+        if (!lost) return connect(...args);
+        Object.assign(socket, { connecting: true });
+        return socket;
+      };
+      return socket;
+    },
     hideProbe: false,
     stopListening: () => void server.close(),
     close: () => {

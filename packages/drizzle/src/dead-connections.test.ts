@@ -6,7 +6,7 @@ import { sql } from 'drizzle-orm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { createDb } from './client.js';
-import { fakePostgres } from './fake-postgres.test-helper.js';
+import { fakePostgres, fakeSsl } from './fake-postgres.test-helper.js';
 
 import type { AddressInfo, Socket } from 'node:net';
 import type { MockInstance } from 'vitest';
@@ -214,23 +214,137 @@ describe('a server that goes silent', () => {
     expect(await query).not.toBe('ok');
   });
 
-  it('gives up when the server answers nothing at all, and not before', async () => {
-    const { db } = open(fake.url);
-    await db.execute(sql`select 1`);
-    fake.deaf = true;
+  it('gives up without a TCP connection six times in a row, and not before', async () => {
+    let probes = 0;
+    // The first attempt is the query's own; the fourth probe gets through.
+    fake.unreachable = (attempt) => {
+      probes = attempt - 1;
+      return probes > 0 && probes !== 4;
+    };
+    fake.silentOn = /select 1/;
+    const { db } = open(fake.url, { pool: { max: 2, stream: fake.stream } });
     const query = outcome(db.execute(sql`select 1`));
-    await vi.waitUntil(() => fake.probes.length === 4, { timeout: 5000 });
-    // One answer starts the count again.
-    fake.deaf = false;
+    await vi.waitUntil(() => [...fake.connections][0]?.silent);
     const [connection] = fake.connections;
     if (!connection) throw new Error('no connection');
     connection.state = 'active';
-    await vi.waitUntil(() => fake.probes.length === 6, { timeout: 5000 });
-    fake.deaf = true;
-    const before = fake.probes.length;
     expect(await query).toBe('Database connection went silent');
-    expect(fake.probes.length - before).toBeGreaterThanOrEqual(5);
-    expect(fake.maxProbes()).toBe(1);
+    expect(probes).toBe(10);
+  });
+
+  it('leaves a query alone while the server is slow to log the probe in', async () => {
+    const { db } = open(fake.url);
+    fake.slowMs = 2000;
+    const query = outcome(db.execute(sql`select slow`));
+    await vi.waitUntil(() => [...fake.connections][0]?.state === 'active');
+    fake.deaf = true;
+    expect(await query).toBe('ok');
+    expect(fake.probes.length).toBeGreaterThan(6);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('leaves a query alone while the name of the server does not resolve', async () => {
+    let probes = 0;
+    fake.unreachable = (attempt) => {
+      probes = attempt - 1;
+      return probes > 0;
+    };
+    const { db } = open(fake.url.replace('127.0.0.1', 'localhost'), {
+      pool: { max: 2, stream: fake.stream }
+    });
+    fake.slowMs = 2000;
+    expect(await outcome(db.execute(sql`select slow`))).toBe('ok');
+    expect(probes).toBeGreaterThan(6);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('keeps a finding while the next probes get no connection', async () => {
+    let probes = 0;
+    fake.unreachable = (attempt) => {
+      probes = attempt - 1;
+      return probes > 0 && probes % 2 === 0;
+    };
+    fake.silentOn = /select 1/;
+    const { db } = open(fake.url, { pool: { max: 2, stream: fake.stream } });
+    expect(await outcome(db.execute(sql`select 1`))).toBe(
+      'Database connection went silent'
+    );
+    expect(probes).toBe(3);
+  });
+
+  it.each([
+    ['', undefined, 10],
+    // Arrives in pieces a quarter of the size.
+    [' over TLS', fakeSsl, 2]
+  ])(
+    'leaves a large query%s alone while it is still on its way',
+    async (_name, ssl, readPauseMs) => {
+      let socket: Socket | undefined;
+      // The queue shrinks in steps, which must stay well below the limit.
+      const deadConnectionMs = 2 * LIMIT_MS;
+      const { getPool } = open(fake.url, {
+        deadConnectionMs,
+        pool: {
+          max: 1,
+          ssl,
+          stream: () => {
+            const stream = fake.stream();
+            socket ??= stream;
+            return stream;
+          }
+        }
+      });
+      const own = await getPool().connect();
+      const handle = (
+        socket as unknown as { _handle: { writeQueueSize: number } }
+      )._handle;
+      fake.readPauseMs = readPauseMs;
+      const startedAt = Date.now();
+      const query = outcome(own.query(`select '${'x'.repeat(24_000_000)}'`));
+      await vi.waitUntil(() => handle.writeQueueSize === 0, {
+        timeout: 15_000,
+        interval: 5
+      });
+      const uploadMs = Date.now() - startedAt;
+      // What the kernel still holds is out of sight; let the server read it.
+      fake.readPauseMs = 0;
+      expect(await query).toBe('ok');
+      own.release();
+      expect(uploadMs).toBeGreaterThan(3 * deadConnectionMs);
+      expect(warn).not.toHaveBeenCalled();
+    },
+    20_000
+  );
+
+  it('leaves an answer alone that the app has paused', async () => {
+    const { getPool } = open(fake.url);
+    const own = await getPool().connect();
+    const { stream } = (own as unknown as { connection: { stream: Socket } })
+      .connection;
+    fake.slowMs = 50;
+    const query = outcome(own.query('select slow'));
+    stream.pause();
+    await sleep(1200);
+    expect(warn).not.toHaveBeenCalled();
+    stream.resume();
+    expect(await query).toBe('ok');
+    own.release();
+  });
+
+  it('still works when Node does not tell the size of the queue', async () => {
+    const { getPool } = open(fake.url);
+    const own = await getPool().connect();
+    const { stream } = (
+      own as unknown as { connection: { stream: { _handle: object } } }
+    ).connection;
+    Object.defineProperty(stream._handle, 'writeQueueSize', {
+      value: undefined
+    });
+    fake.silentOn = /select 1/;
+    expect(await outcome(own.query('select 1'))).toBe(
+      'Database connection went silent'
+    );
+    own.release();
   });
 
   it('asks outside the pool, once at a time, and closes what it opened', async () => {
