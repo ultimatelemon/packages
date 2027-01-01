@@ -48,6 +48,7 @@ dynamic (`export const dynamic = 'force-dynamic'`).
 | `connectionString` | `$DATABASE_URL` | Read at the first query, not at `createDb`           |
 | `pool`             | see below       | Any `pg` `PoolConfig`, merged over the defaults      |
 | `cacheKey`         | `'default'`     | Separates two databases in one process               |
+| `deadConnectionMs` | `15000`         | See [Dead connections](#dead-connections); 0 is off  |
 | _other_            |                 | Passed to `drizzle()`: `casing`, `logger`, and so on |
 
 Pool defaults: `max` from `$DATABASE_POOL_MAX` (10 when unset, capped at 20),
@@ -100,6 +101,65 @@ its own forwarding listener attached while a client is idle in the pool, not
 while it is checked out). `createDb` attaches a listener for both cases —
 `pool.on('error', ...)` and a per-client listener added on `pool`'s
 `'connect'` event — so this package's defaults cannot introduce that crash.
+
+### Dead connections
+
+When a database server goes down hard, nothing closes its connections: a query
+that was on its way waits until the kernel gives up, some 15 minutes. The
+timeouts above do not help, because it is the server that keeps them.
+
+`createDb` therefore watches queries that see no byte go by for
+`deadConnectionMs`. A slow query is silent too, so it does not go by time: it
+asks the server, over a short connection of its own (`application_name`
+`ultimatelemon-drizzle-probe`), whether that backend still works on a query.
+
+- **It does:** nothing happens, however long it takes. `SET LOCAL
+statement_timeout` and queries that wait for each other on one client are safe.
+- **It does not, twice in a row:** the connection is closed, with a
+  `console.warn`. Its queries reject with `Database connection went silent` (in
+  `cause`, through Drizzle) and the pool has its place back, after 20 to 30
+  seconds.
+- **No answer to the TCP handshake, six times in a row:** the same, within a
+  minute and a half. Any other outcome starts the count again.
+- **Anything else** (an error from Postgres, a slow login, a refused connection,
+  an error that there is no route, DNS, TLS, a state it may not see) proves
+  nothing, and the connection stays.
+
+This covers `db`, prepared statements, `getPool().query()` and clients from
+`getPool().connect()`; those last ones you still release yourself.
+
+- After an error on `COMMIT`, the transaction may or may not have been
+  committed. Never repeat it blindly.
+- A server that accepts connections but never answers them looks just like one
+  that is slow. Its queries keep waiting until it answers again, or until its
+  machine goes down and the kernel gives up. The same goes for a proxy in front
+  of a dead server.
+- A live query is closed when new connections get no TCP answer six times in a
+  row while the old one still works: a full backlog, or a firewall that drops
+  new connections. Set it to 0 where that can last longer than half a minute
+  during a query you cannot repeat.
+- With a name that has several addresses, a last one that stays silent counts as
+  no answer, even when another one refuses.
+- A server that is gone from the app's own network often gives an error that
+  there is no route instead of silence. That closes nothing: the queries wait
+  until the address answers again, as after a failover, or the kernel gives up.
+- Behind a pooler such as PgBouncer the server cannot be asked about a
+  connection, so only the six missing answers count.
+- A large query on its way counts as progress, but only in steps: the kernel
+  takes it from Node in pieces and may hold up to a few megabytes. On a line that
+  needs more than 20 seconds for one piece, set a higher limit.
+- A client whose stream is paused, as by a slow reader of `COPY TO`, is left
+  alone.
+- Set it to 0 when one address leads to several Postgres servers, such as a
+  Service in front of replicas: another server does not know the query, and one
+  that is silent for longer than the limit would be closed.
+- A pool whose `stream` option is a socket instead of a function is not watched.
+- It reads fields of `pg` that are not documented. Without them, as with
+  `pg-native`, it does nothing.
+
+`db.transaction` is our own copy of the one in Drizzle 1.0. Up to 0.45 Drizzle
+never gives a connection back when `BEGIN` fails on it. Remove
+`src/transaction.ts` once we are on 1.0.
 
 `createDb` returns:
 
@@ -226,6 +286,10 @@ The lock sits on its own `Client`, not a pool: Postgres releases a
 session-level advisory lock when that connection drops, even on a hard kill. A
 row in a table would not.
 
+The connection has no other limits, so that a long migration is never cut off. The
+price: on a server that goes down hard it can wait some 15 minutes. The startup
+probe of Kubernetes ends that sooner.
+
 `lock_timeout` means a container stuck behind a jammed migration fails visibly
 instead of hanging.
 
@@ -242,4 +306,5 @@ the sha256 of the migration file, the timestamp is `when` from
 `npm test` runs the unit tests. With `TEST_DATABASE_URL` set it also runs a
 query, a real unique violation, a check that `lock_timeout` arrives as a
 session GUC, and a check that a client actually checked out of the pool
-keeps its own `'error'` listener, against that database.
+keeps its own `'error'` listener, against that database, as well as the tests for
+dead connections that need a real server.

@@ -21,3 +21,13 @@ jobs:
       contents: read
     with:
       node-version: '26'
+
+  # Apart, because `quality / quality` is the required check: with a database
+  # that job is skipped, and a skipped check counts as passed.
+  database:
+    uses: ultimatelemon/shared-actions/.github/workflows/node-quality.yml@v1
+    permissions:
+      contents: read
+    with:
+      node-version: '26'
+      postgres-image: postgres:18-alpine

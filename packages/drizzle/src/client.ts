@@ -1,6 +1,9 @@
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 
+import { closeDeadConnections } from './dead-connections.js';
+import { releaseFailedTransactions } from './transaction.js';
+
 import type { DrizzleConfig } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import type { PoolConfig } from 'pg';
@@ -23,6 +26,8 @@ export interface CreateDbOptions<TSchema extends Schema> extends Omit<
   connectionString?: string;
   pool?: Omit<PoolConfig, 'connectionString'>;
   cacheKey?: string;
+  /** Silence after which the server is asked about a query; 0 is never. */
+  deadConnectionMs?: number;
 }
 
 export interface DbClient<TSchema extends Schema> {
@@ -64,6 +69,8 @@ const DEFAULT_CONNECTION_TIMEOUT_MS = 5000;
 const DEFAULT_LOCK_TIMEOUT_MS = 3_000;
 const DEFAULT_STATEMENT_TIMEOUT_MS = 10_000;
 const DEFAULT_IDLE_IN_TRANSACTION_TIMEOUT_MS = 10_000;
+// Above statement_timeout, so that an ordinary query never causes a probe.
+const DEFAULT_DEAD_CONNECTION_MS = 15_000;
 // closeDb() waits for pool.end(), but pg-pool only calls its end-callback
 // once every checked-out client is released (see _pulseQueue() in pg-pool's
 // own source); a forgotten pool.connect() without release(), or a
@@ -121,6 +128,7 @@ export function createDb<TSchema extends Schema>(
     connectionString,
     pool: poolConfig,
     cacheKey = 'default',
+    deadConnectionMs = DEFAULT_DEAD_CONNECTION_MS,
     ...config
   } = options;
 
@@ -171,12 +179,18 @@ export function createDb<TSchema extends Schema>(
           // 'error' directly on the client.
         });
       });
+      if (deadConnectionMs > 0) {
+        closeDeadConnections(cache.pool, deadConnectionMs, cacheKey);
+      }
     }
     return cache.pool;
   }
 
   function getDb(): Db<TSchema> {
-    cache.db ??= drizzle(getPool(), { ...config, schema });
+    if (!cache.db) {
+      cache.db = drizzle(getPool(), { ...config, schema });
+      releaseFailedTransactions(cache.db, getPool());
+    }
     return cache.db;
   }
 
